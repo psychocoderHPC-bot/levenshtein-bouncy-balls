@@ -11,7 +11,7 @@ set(lev_bddicken-rules experiments/bddicken-rules/two_rows.cpp)
 # The runtime experiment provides several algorithms through one dispatcher.
 set(algorithm_runtime-myers Myers)
 set(algorithm_runtime-tiled WagnerFischerTiled)
-set(algorithm_runtime-packed Packed)
+set(algorithm_runtime-myers-packed MyersPacked)
 
 function(lev_source name output)
     if(NOT DEFINED lev_${name})

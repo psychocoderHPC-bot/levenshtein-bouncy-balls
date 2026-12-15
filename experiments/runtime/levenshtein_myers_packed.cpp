@@ -1,4 +1,4 @@
-// Exact byte Levenshtein distances with the packed SIMD algorithm (CPU + GPU through Alpaka).
+// Exact byte Levenshtein distances with the MyersPacked SIMD algorithm (CPU + GPU through Alpaka).
 #include "backendRegistry.hpp"
 
 #include <alpaka/alpaka.hpp>
