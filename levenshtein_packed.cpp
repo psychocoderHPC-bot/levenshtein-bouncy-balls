@@ -285,6 +285,11 @@ struct WaveTask {
     std::uint32_t waveTicks = 0;
 };
 
+struct TallTask {
+    std::uint32_t pairIndex = INVALID_PAIR;
+    std::uint32_t textBase = 0;
+};
+
 struct FallbackTask {
     std::uint32_t pairIndex = 0;
     std::uint32_t patWord = 0;
@@ -300,6 +305,7 @@ struct Layout {
     std::uint64_t resolvedOff = 0;
     std::uint64_t waveOff = 0;
     std::uint64_t waveIdxOff = 0;
+    std::uint64_t tallOff = 0;
     std::uint64_t fallbackOff = 0;
 };
 
@@ -368,6 +374,8 @@ struct GpuScratch {
     std::vector<GpuPlan> plans;
     std::vector<WaveTask> waves;
     std::vector<std::uint32_t> waveIndex;
+    std::vector<TallTask> tallTasks;
+    std::uint32_t tallMaxArena = 0;
     std::vector<FallbackTask> fallbacks;
     std::vector<Byte> needMask;
     std::array<std::array<std::vector<std::uint32_t>, MAX_B + 1>, WAVE_BUCKET_G> buckets;
@@ -538,63 +546,104 @@ ALPAKA_FN_INLINE constexpr TallCarry<V> tallAdvance(TallChanges<V>& column, cons
     return across.last();
 }
 
-ALPAKA_FN_ACC ALPAKA_FN_INLINE void runTallSingle(Acc auto const& acc, WaveTask const& wave, PairDesc const& d,
-                                                  std::uint32_t lane, std::uint32_t const* table,
-                                                  Byte const* sharedBytes, long* scores) {
-    constexpr std::uint32_t Wc = ALPAKA_TYPEOF(acc)::getWarpSize();
-    using Bits = std::uint32_t;
-    std::uint32_t const B = d.blocks;
-    std::uint32_t const S = d.textLen;
-    Byte const* const source = sharedBytes + wave.textBase + (Wc - lane);
-    std::uint32_t const* const tableLane = table + lane;
+struct TallKernel {
+    std::uint32_t dynSharedMemBytes = 0;
 
-    auto column = TallChanges<Bits>::ascending();
-    TallCarry<Bits> above{.not_positive = ~Bits{0}, .negative = 0};
-    const TallCarry<Bits> zero{};
-    auto exchange = [&](const TallCarry<Bits>& across) {
-        above = {warp::shflUp(acc, whole, across.not_positive, 1u),
-                 warp::shflUp(acc, whole, across.negative, 1u)};
-    };
-    auto step = [&](const Bits& matches) {
-        const TallCarry<Bits> carry = lane ? above.last() : zero;
-        tallAdvance(column, matches, carry, exchange, true);
-    };
-    auto eqAt = [&](std::uint32_t t) ALPAKA_LAMBDA_INLINE -> Bits {
-        return tableLane[static_cast<std::uint32_t>(source[t]) * Wc];
-    };
-    std::uint32_t const last = B - 1u;
-    if (S >= Wc) {
-        for (std::uint32_t t = 0; t < Wc; ++t) step(eqAt(t));
-        Bits matches = eqAt(Wc);
+    ALPAKA_FN_ACC void operator()(Acc auto const& acc, const Byte* meta, Layout layout, std::uint32_t pairCount,
+                                  std::uint32_t taskCount, std::uint32_t classes, std::uint32_t padClass,
+                                  long* scores) const {
+        constexpr std::uint32_t Wc = ALPAKA_TYPEOF(acc)::getWarpSize();
+        std::uint32_t const lane = warp::getLaneIdx(acc);
+        std::uint32_t* const shared = onAcc::getDynSharedMem<std::uint32_t>(acc);
+        Byte* const sharedBytes = reinterpret_cast<Byte*>(shared);
+        const TallTask* tasks = reinterpret_cast<const TallTask*>(meta + layout.tallOff);
+        const PairDesc* pairs = reinterpret_cast<const PairDesc*>(meta + layout.pairOff);
+        const Byte* resolved = meta + layout.resolvedOff;
+        const Byte* packed = meta + layout.packedOff;
+        for (auto idx : onAcc::makeIdxMap(acc, onAcc::worker::linearWarpsInGrid, IdxRange{taskCount})) {
+            std::uint32_t const taskId = static_cast<std::uint32_t>(idx.x());
+            if (taskId >= taskCount) continue;
+            TallTask const task = tasks[taskId];
+            std::uint32_t const slot = task.pairIndex;
+            if (slot >= pairCount || resolved[slot] != 0) continue;
+            PairDesc const d = pairs[slot];
+            using Bits = std::uint32_t;
+            std::uint32_t const B = d.blocks;
+            if (B == 0u) continue;
+            std::uint32_t const S = d.textLen;
+            std::uint32_t* const maskTable = shared;
 #pragma unroll 4
-        for (std::uint32_t t = Wc; t < S; ++t) {
-            const Bits next = eqAt(t + 1u);
-            step(matches);
-            matches = next;
-        }
-        for (std::uint32_t s = 0; s < last; ++s) {
-            const Bits next = eqAt(S + s);
-            const TallCarry<Bits> carry = lane ? above.last() : zero;
-            tallAdvance(column, next, carry, exchange, s < lane);
-        }
-    } else {
-        // Short text with one warp per pair: the prologue commits every tick,
-        // then the last lanes finish their staggered tail.
-        for (std::uint32_t t = 0; t < S; ++t) step(eqAt(t));
-        for (std::uint32_t s = 0; s < last; ++s) {
-            const Bits next = eqAt(S + s);
-            const TallCarry<Bits> carry = lane ? above.last() : zero;
-            tallAdvance(column, next, carry, exchange, s < lane);
+            for (std::uint32_t c = 0; c < classes; ++c) maskTable[c * Wc + lane] = 0u;
+            if (lane < B) {
+                std::uint32_t const first = lane * 32u;
+                std::uint32_t const remain = d.patLen > first ? d.patLen - first : 0u;
+                std::uint32_t const count = remain < 32u ? remain : 32u;
+                Byte const* const pat = packed + d.patOffset + first;
+                std::uint32_t* const maskLane = maskTable + lane;
+#pragma unroll 4
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    std::uint32_t const cls = static_cast<std::uint32_t>(pat[i]);
+                    maskLane[cls * Wc] |= (std::uint32_t{1} << i);
+                }
+            }
+            Byte* const buf = sharedBytes + task.textBase;
+            Byte const* const src = packed + d.textOffset;
+#pragma unroll 4
+            for (std::uint32_t i = lane; i < S; i += Wc) buf[Wc + i] = src[i];
+            buf[lane] = static_cast<Byte>(padClass);
+            buf[Wc + S + lane] = static_cast<Byte>(padClass);
+            onAcc::syncBlockThreads(acc);
+
+            Byte const* const source = sharedBytes + task.textBase + (Wc - lane);
+            std::uint32_t const* const tableLane = shared + lane;
+            auto column = TallChanges<Bits>::ascending();
+            TallCarry<Bits> above{.not_positive = ~Bits{0}, .negative = 0};
+            const TallCarry<Bits> zero{};
+            auto exchange = [&](const TallCarry<Bits>& across) {
+                above = {warp::shflUp(acc, whole, across.not_positive, 1u),
+                         warp::shflUp(acc, whole, across.negative, 1u)};
+            };
+            auto step = [&](const Bits& matches) {
+                const TallCarry<Bits> carry = lane ? above.last() : zero;
+                tallAdvance(column, matches, carry, exchange, true);
+            };
+            auto eqAt = [&](std::uint32_t t) ALPAKA_LAMBDA_INLINE -> Bits {
+                return tableLane[static_cast<std::uint32_t>(source[t]) * Wc];
+            };
+            std::uint32_t const last = B - 1u;
+            if (S >= Wc) {
+                for (std::uint32_t t = 0; t < Wc; ++t) step(eqAt(t));
+                Bits matches = eqAt(Wc);
+#pragma unroll 4
+                for (std::uint32_t t = Wc; t < S; ++t) {
+                    const Bits next = eqAt(t + 1u);
+                    step(matches);
+                    matches = next;
+                }
+                for (std::uint32_t s = 0; s < last; ++s) {
+                    const Bits next = eqAt(S + s);
+                    const TallCarry<Bits> carry = lane ? above.last() : zero;
+                    tallAdvance(column, next, carry, exchange, s < lane);
+                }
+            } else {
+                // Short text with one warp per pair: the prologue commits every tick,
+                // then the last lanes finish their staggered tail.
+                for (std::uint32_t t = 0; t < S; ++t) step(eqAt(t));
+                for (std::uint32_t s = 0; s < last; ++s) {
+                    const Bits next = eqAt(S + s);
+                    const TallCarry<Bits> carry = lane ? above.last() : zero;
+                    tallAdvance(column, next, carry, exchange, s < lane);
+                }
+            }
+            std::uint32_t const first = lane * 32u;
+            std::uint32_t const remaining = d.patLen > first ? d.patLen - first : 0u;
+            int delta = remaining ? column.sum(remaining < 32u ? remaining : 32u) : 0;
+            for (std::uint32_t stepSize = Wc / 2u; stepSize != 0u; stepSize >>= 1)
+                delta += warp::shflDown(acc, whole, delta, stepSize);
+            if (lane == 0u) scores[d.rank] = static_cast<long>(d.textLen) + static_cast<long>(delta);
         }
     }
-
-    std::uint32_t const first = lane * 32u;
-    std::uint32_t const remaining = d.patLen > first ? d.patLen - first : 0u;
-    int delta = remaining ? column.sum(remaining < 32u ? remaining : 32u) : 0;
-    for (std::uint32_t stepSize = Wc / 2u; stepSize != 0u; stepSize >>= 1)
-        delta += warp::shflDown(acc, whole, delta, stepSize);
-    if (lane == 0u) scores[d.rank] = static_cast<long>(d.textLen) + static_cast<long>(delta);
-}
+};
 
 // One pair per warp (g == W). Text and masks are in shared memory (or text is
 // read from global memory for texts longer than the staging window).
@@ -898,40 +947,6 @@ struct WaveKernel {
             bool const resolvedFlag = valid && resolved[slotIndex] != 0;
             bool const groupActive = valid && !resolvedFlag;
             if (g == Wc && !groupActive) continue;
-
-            bool const tallLayout =
-                g == Wc && b == 1u && (wave.flags & TALL_LAYOUT_FLAG) != 0u;
-            if (tallLayout) {
-                if (valid) {
-                    std::uint32_t* const maskTable = shared;
-#pragma unroll 4
-                    for (std::uint32_t c = 0; c < classes; ++c) maskTable[c * Wc + lane] = 0u;
-                    std::uint32_t const B = d.blocks;
-                    if (lane < B) {
-                        std::uint32_t const first = lane * 32u;
-                        std::uint32_t const remain = d.patLen > first ? d.patLen - first : 0u;
-                        std::uint32_t const count = remain < 32u ? remain : 32u;
-                        Byte const* const pat = packed + d.patOffset + first;
-                        std::uint32_t* const maskLane = maskTable + lane;
-#pragma unroll 4
-                        for (std::uint32_t i = 0; i < count; ++i) {
-                            std::uint32_t const cls = static_cast<std::uint32_t>(pat[i]);
-                            maskLane[cls * Wc] |= (std::uint32_t{1} << i);
-                        }
-                    }
-                    Byte* const buf = sharedBytes + wave.textBase;
-                    Byte const* const src = packed + d.textOffset;
-                    std::uint32_t const S = d.textLen;
-#pragma unroll 4
-                    for (std::uint32_t i = lane; i < S; i += Wc)
-                        buf[Wc + i] = src[i];
-                    buf[lane] = static_cast<Byte>(padClass);
-                    buf[Wc + S + lane] = static_cast<Byte>(padClass);
-                }
-                onAcc::syncBlockThreads(acc);
-                runTallSingle(acc, wave, d, lane, shared, sharedBytes, scores);
-                continue;
-            }
 
             bool useShared = false;
             if (g == Wc)
@@ -1328,6 +1343,8 @@ void run(alpaka::concepts::Executor auto executor, char** input, Size count, lon
     // emitted first (largest g); packed waves sort their bucket by text length.
     scratch.waves.clear();
     scratch.waveIndex.clear();
+    scratch.tallTasks.clear();
+    scratch.tallMaxArena = 0;
     for (auto& bucketG : scratch.buckets)
         for (auto& bucket : bucketG) bucket.clear();
     if (numFast != 0) {
@@ -1448,13 +1465,43 @@ void run(alpaka::concepts::Executor auto executor, char** input, Size count, lon
         }
     }
 
+    // Split tall-layout waves into a compact per-warp task list so the tall
+    // kernel is self-contained, and compact the regular wave index.
+    {
+        std::vector<WaveTask> regularWaves;
+        std::vector<std::uint32_t> regularIndex;
+        regularWaves.reserve(scratch.waves.size());
+        regularIndex.reserve(scratch.waveIndex.size());
+        for (WaveTask const& wave : scratch.waves) {
+            if ((wave.flags & TALL_LAYOUT_FLAG) != 0u) {
+                std::uint64_t const pos = wave.pairBase;
+                if (pos < scratch.waveIndex.size()) {
+                    std::uint32_t const slot = scratch.waveIndex[pos];
+                    if (slot != INVALID_PAIR && slot < numPlanned) {
+                        scratch.tallTasks.push_back({slot, wave.textBase});
+                        scratch.tallMaxArena = std::max(scratch.tallMaxArena, wave.arenaBytes);
+                    }
+                }
+                continue;
+            }
+            WaveTask regular = wave;
+            regular.pairBase = regularIndex.size();
+            std::uint32_t const P = W / regular.g;
+            for (std::uint32_t k = 0; k < P; ++k) {
+                std::uint64_t const pos = wave.pairBase + k;
+                regularIndex.push_back(pos < scratch.waveIndex.size() ? scratch.waveIndex[pos] : INVALID_PAIR);
+            }
+            regularWaves.push_back(regular);
+        }
+        scratch.waves.swap(regularWaves);
+        scratch.waveIndex.swap(regularIndex);
+    }
+
     // Some tall waves build their masks locally. Skip global mask precompute
-    // for pattern words that no other wave reads. Keep all waves in one launch
-    // so short and tall waves overlap instead of serializing two grids.
+    // for pattern words that no other regular wave reads.
     if (masksEnabled) {
         scratch.needMask.assign(count, Byte{0});
         for (WaveTask const& wave : scratch.waves) {
-            if ((wave.flags & TALL_LAYOUT_FLAG) != 0u) continue;
             std::uint32_t const P = W / wave.g;
             for (std::uint32_t k = 0; k < P; ++k) {
                 std::uint64_t const pos = wave.pairBase + k;
@@ -1509,6 +1556,7 @@ void run(alpaka::concepts::Executor auto executor, char** input, Size count, lon
         lo.resolvedOff = take(scratch.pairDescs.size());
         lo.waveOff = take(scratch.waves.size() * sizeof(WaveTask));
         lo.waveIdxOff = take(scratch.waveIndex.size() * sizeof(std::uint32_t));
+        lo.tallOff = take(scratch.tallTasks.size() * sizeof(TallTask));
         lo.fallbackOff = take(scratch.fallbacks.size() * sizeof(FallbackTask));
         scratch.layout = lo;
         scratch.metaBytes = std::max<Size>(1, static_cast<Size>(lay));
@@ -1530,6 +1578,7 @@ void run(alpaka::concepts::Executor auto executor, char** input, Size count, lon
         std::memset(hostMeta + lo.resolvedOff, 0, scratch.pairDescs.size());
         put(lo.waveOff, scratch.waves.data(), scratch.waves.size() * sizeof(WaveTask));
         put(lo.waveIdxOff, scratch.waveIndex.data(), scratch.waveIndex.size() * sizeof(std::uint32_t));
+        put(lo.tallOff, scratch.tallTasks.data(), scratch.tallTasks.size() * sizeof(TallTask));
         put(lo.fallbackOff, scratch.fallbacks.data(), scratch.fallbacks.size() * sizeof(FallbackTask));
     }
 
@@ -1545,6 +1594,13 @@ void run(alpaka::concepts::Executor auto executor, char** input, Size count, lon
         queue.enqueue(spec, KernelBundle{MaskBuildKernel{}, static_cast<const Byte*>(metaDev.data()), lo,
                                          static_cast<std::uint32_t>(count), gpuClasses, scratch.totalMaskWords,
                                          masksBuf.data()});
+    }
+    if (!scratch.tallTasks.empty()) {
+        auto spec = onHost::FrameSpec{Vec{scratch.tallTasks.size()}, Vec{Wsize}, executor};
+        queue.enqueue(spec, KernelBundle{TallKernel{scratch.tallMaxArena}, static_cast<const Byte*>(metaDev.data()), lo,
+                                         static_cast<std::uint32_t>(scratch.pairDescs.size()),
+                                         static_cast<std::uint32_t>(scratch.tallTasks.size()),
+                                         gpuClasses, gpuPadClass, scoresBuf.data()});
     }
     if (!scratch.waves.empty()) {
         std::uint32_t maxArena = 0;
