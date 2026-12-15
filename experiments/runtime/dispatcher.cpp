@@ -122,6 +122,9 @@ void loadLibraries() {
         } else if (algorithm.name == "WagnerFischerTiled") {
             for (auto const& api : runtimeApis)
                 files.push_back("liblevenshtein_alpaka_" + api + "_wagner_fischer_tiled.so");
+        } else if (algorithm.name == "Packed") {
+            for (auto const& api : runtimeApis)
+                files.push_back("liblevenshtein_alpaka_" + api + "_packed.so");
         } else {
             if (!current.errors.empty()) current.errors += '\n';
             current.errors += "Unknown Alpaka algorithm '" + algorithm.name + "'";
