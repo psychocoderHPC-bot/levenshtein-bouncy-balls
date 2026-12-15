@@ -14,6 +14,7 @@ for a single checker (`LEV_EXPERIMENT`) or a list of competitors (`LEV_COMPARE`)
 | [`route-a2`](route_a2.cpp) | GPU wavefront adapted to CPU SIMD | CPU, GPU |
 | [`runtime-myers`](runtime/levenshtein.cpp) | René’s Myers implementation | CPU, GPU |
 | [`runtime-tiled`](runtime/levenshtein_tiled.cpp) | René’s tiled Wagner–Fischer | CPU, GPU |
+| [`runtime-myers-packed`](runtime/levenshtein_myers_packed.cpp) | MyersPacked SIMD CPU and GPU wavefront | CPU, GPU |
 | [`bddicken-rules`](bddicken-rules/two_rows.cpp) | Two-row Wagner–Fischer | Serial CPU |
 
 **For the closest comparison with bddicken/languages**, use
@@ -55,10 +56,10 @@ Add single-file entries to [the catalog](entries.cmake); the driver needs no per
 ## Runtime selection
 
 `-DLEV_EXPERIMENT=runtime` builds René’s [dispatcher](runtime/dispatcher.cpp) and all
-applicable plugins beside `check`. Use `-DLEV_ALGORITHMS='Myers;WagnerFischerTiled'`
-to narrow the set. For a mixed CPU/CUDA build, use a fresh `build/runtime` directory, replace `-DLEV_BACKEND=cuda` with
-`-Dalpaka_DEP_CUDA=ON -Dalpaka_DEP_OMP=OFF` and replace `-DLEV_COMPARE=...` with
-`-DLEV_EXPERIMENT=runtime`. Then use:
+applicable plugins beside `check`. Use `-DLEV_ALGORITHMS='Myers;WagnerFischerTiled;MyersPacked'`
+to narrow the set. For a mixed CPU/CUDA build, use a fresh `build/runtime` directory,
+replace `-DLEV_BACKEND=cuda` with `-Dalpaka_DEP_CUDA=ON -Dalpaka_DEP_OMP=OFF` and replace
+`-DLEV_COMPARE=...` with `-DLEV_EXPERIMENT=runtime`. Then use:
 
 ```bash
 build/runtime/check --list-algorithms
