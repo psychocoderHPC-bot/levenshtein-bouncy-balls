@@ -537,72 +537,76 @@ ALPAKA_FN_ACC ALPAKA_FN_INLINE BlockStep blockStep(std::uint32_t vp, std::uint32
 // One pair per warp with one 32-bit pattern block per lane (B <= W). The
 // direct class masks are staged as [class][lane], so each lane reads its own
 // bank, and the text is staged as dense classes with W zero-padding classes on
-// both sides. The tick uses a branchless commit and two parallel shuffles of
-// the horizontal differences, avoiding a pack/unpack step on the carry latency.
+// both sides. The tick is the branchless Myers update of levenshtein.cpp:
+// carry enters at the last addition, commit follows the unconditional carry
+// exchange, and the steady loop prefetches the next match mask.
 ALPAKA_FN_ACC ALPAKA_FN_INLINE void runTallSingle(Acc auto const& acc, WaveTask const& wave, PairDesc const& d,
                                                   std::uint32_t lane, std::uint32_t const* table,
                                                   Byte const* sharedBytes, long* scores) {
     constexpr std::uint32_t Wc = ALPAKA_TYPEOF(acc)::getWarpSize();
     std::uint32_t const B = d.blocks;
     std::uint32_t const S = d.textLen;
-    Byte const* textLane = sharedBytes + wave.textBase + (Wc - lane);
-    std::uint32_t vp = 0xFFFFFFFFu;
-    std::uint32_t vn = 0u;
-    std::uint32_t inPc = 0u;
-    std::uint32_t inNc = 0u;
+    Byte const* const source = sharedBytes + wave.textBase + (Wc - lane);
+    std::uint32_t up = 0xFFFFFFFFu;
+    std::uint32_t down = 0u;
+    // The horizontal differences of the lane above, in the Carry encoding of
+    // the baseline kernel. The first values preserve the column of a waiting lane.
+    std::uint32_t aboveNp = 0xFFFFFFFFu;
+    std::uint32_t aboveNeg = 0u;
 
-    auto advance = [&](std::uint32_t eq, bool commit) ALPAKA_LAMBDA_INLINE {
-        std::uint32_t const pc = (lane == 0u) ? 1u : inPc;
-        std::uint32_t const nc = (lane == 0u) ? 0u : inNc;
-        std::uint32_t const vc = eq | vn;
-        std::uint32_t const sum = ((eq & vp) + vp) + nc;
-        std::uint32_t const hp = vn | ~(vp | eq | sum);
-        std::uint32_t const hn = vp & (eq | ~sum);
-        std::uint32_t const hps = (hp << 1) | pc;
-        std::uint32_t const hns = (hn << 1) | nc;
-        std::uint32_t const nvp = hns | ~(vc | hps);
-        std::uint32_t const nvn = hps & vc;
-        std::uint32_t const live = 0u - static_cast<std::uint32_t>(commit);
-        std::uint32_t const hpOut = hp & live;
-        std::uint32_t const hnOut = hn & live;
-        std::uint32_t const hpUp = warp::shflUp(acc, whole, hpOut, 1u, Wc);
-        std::uint32_t const hnUp = warp::shflUp(acc, whole, hnOut, 1u, Wc);
-        inPc = hpUp >> 31;
-        inNc = hnUp >> 31;
-        vp ^= live & (vp ^ nvp);
-        vn ^= live & (vn ^ nvn);
+    auto step = [&](std::uint32_t matches) ALPAKA_LAMBDA_INLINE {
+        std::uint32_t const carryNp = (lane != 0u) ? (aboveNp >> 31) : 0u;
+        std::uint32_t const carryNeg = (lane != 0u) ? (aboveNeg >> 31) : 0u;
+        std::uint32_t const free = matches | down;
+        std::uint32_t const sum = ((matches & up) + up) + carryNeg;
+        std::uint32_t const acrossNp = (up | matches | sum) & ~down;
+        std::uint32_t const acrossNeg = up & (matches | ~sum);
+        aboveNp = warp::shflUp(acc, whole, acrossNp, 1u, Wc);
+        aboveNeg = warp::shflUp(acc, whole, acrossNeg, 1u, Wc);
+        std::uint32_t const rowNp = (acrossNp << 1) | carryNp;
+        std::uint32_t const rowNeg = (acrossNeg << 1) | carryNeg;
+        up = (rowNeg & free) | (rowNp & ~free);
+        down = free & ~rowNp;
+    };
+    auto stepMaybe = [&](std::uint32_t matches, bool commit) ALPAKA_LAMBDA_INLINE {
+        std::uint32_t const carryNp = (lane != 0u) ? (aboveNp >> 31) : 0u;
+        std::uint32_t const carryNeg = (lane != 0u) ? (aboveNeg >> 31) : 0u;
+        std::uint32_t const free = matches | down;
+        std::uint32_t const sum = ((matches & up) + up) + carryNeg;
+        std::uint32_t const acrossNp = (up | matches | sum) & ~down;
+        std::uint32_t const acrossNeg = up & (matches | ~sum);
+        aboveNp = warp::shflUp(acc, whole, acrossNp, 1u, Wc);
+        aboveNeg = warp::shflUp(acc, whole, acrossNeg, 1u, Wc);
+        if (commit) {
+            std::uint32_t const rowNp = (acrossNp << 1) | carryNp;
+            std::uint32_t const rowNeg = (acrossNeg << 1) | carryNeg;
+            up = (rowNeg & free) | (rowNp & ~free);
+            down = free & ~rowNp;
+        }
     };
     auto eqAt = [&](std::uint32_t t) ALPAKA_LAMBDA_INLINE -> std::uint32_t {
-        return table[static_cast<std::uint32_t>(textLane[t]) * Wc + lane];
+        return table[static_cast<std::uint32_t>(source[t]) * Wc + lane];
     };
 
-    std::uint32_t const proEnd = S < Wc ? S : Wc;
+    if (S >= Wc) {
+        for (std::uint32_t t = 0; t < Wc; ++t) step(eqAt(t));
+        std::uint32_t matches = eqAt(Wc);
 #pragma unroll 4
-    for (std::uint32_t t = 0; t < proEnd; ++t) advance(eqAt(t), true);
-
-    std::uint32_t eq = 0u;
-    if (proEnd < S) {
-        eq = eqAt(proEnd);
-#pragma unroll 4
-        for (std::uint32_t t = proEnd; t < S; ++t) {
+        for (std::uint32_t t = Wc; t < S; ++t) {
             std::uint32_t const next = eqAt(t + 1u);
-            advance(eq, true);
-            eq = next;
+            step(matches);
+            matches = next;
         }
-    } else if (B > 1u) {
-        eq = eqAt(S);
+    } else {
+        for (std::uint32_t t = 0; t < S; ++t) step(eqAt(t));
     }
-#pragma unroll 4
-    for (std::uint32_t s = 0; s + 1u < B; ++s) {
-        std::uint32_t const next = eqAt(S + s + 1u);
-        advance(eq, s < lane);
-        eq = next;
-    }
+    std::uint32_t const last = B - 1u;
+    for (std::uint32_t s = 0; s < last; ++s) stepMaybe(eqAt(S + s), s < lane);
 
     std::int32_t dsum = 0;
     if (lane < B) {
         std::uint32_t const live = (lane + 1u == B) ? tailMask(d.patLen) : 0xFFFFFFFFu;
-        dsum = alpaka::popcount(vp & live) - alpaka::popcount(vn & live);
+        dsum = alpaka::popcount(up & live) - alpaka::popcount(down & live);
     }
     for (std::uint32_t off = Wc / 2u; off != 0u; off >>= 1)
         dsum += warp::shflDown(acc, whole, dsum, off, Wc);
@@ -878,9 +882,9 @@ struct WaveKernel {
     std::uint32_t dynSharedMemBytes = 0;
 
     ALPAKA_FN_ACC void operator()(Acc auto const& acc, const Byte* meta, Layout layout, std::uint32_t pairCount,
-                                  std::uint32_t waveBegin, std::uint32_t waveEnd, std::uint64_t waveSlotCount,
-                                  std::uint64_t launchedWarps, const std::uint32_t* masks, long* scores,
-                                  std::uint32_t classes, std::uint32_t padClass) const {
+                                  std::uint32_t numWaves, std::uint64_t waveSlotCount, std::uint64_t launchedWarps,
+                                  const std::uint32_t* masks, long* scores, std::uint32_t classes,
+                                  std::uint32_t padClass) const {
         constexpr std::uint32_t Wc = ALPAKA_TYPEOF(acc)::getWarpSize();
         std::uint32_t const lane = warp::getLaneIdx(acc);
         std::uint32_t* shared = nullptr;
@@ -897,10 +901,8 @@ struct WaveKernel {
         const Byte* byteClass = meta + layout.classOff;
 
         for (auto idx : onAcc::makeIdxMap(acc, onAcc::worker::linearWarpsInGrid, IdxRange{launchedWarps})) {
-            std::uint64_t const localId = static_cast<std::uint64_t>(idx.x());
-            if (localId >= launchedWarps) continue;
-            std::uint64_t const waveId = static_cast<std::uint64_t>(waveBegin) + localId;
-            if (waveId >= waveEnd) continue;
+            std::uint64_t const waveId = static_cast<std::uint64_t>(idx.x());
+            if (waveId >= numWaves) continue;
             WaveTask const wave = waves[waveId];
             std::uint32_t const g = wave.g;
             std::uint32_t const b = wave.b;
@@ -921,6 +923,7 @@ struct WaveKernel {
             if (tallLayout) {
                 if (valid) {
                     std::uint32_t* const maskTable = shared;
+#pragma unroll 4
                     for (std::uint32_t c = 0; c < classes; ++c) maskTable[c * Wc + lane] = 0u;
                     std::uint32_t const B = d.blocks;
                     if (lane < B) {
@@ -930,6 +933,7 @@ struct WaveKernel {
                         std::uint32_t const count =
                             remain < 32u ? static_cast<std::uint32_t>(remain) : 32u;
                         Byte const* const pat = packed + d.patOffset + first;
+#pragma unroll 4
                         for (std::uint32_t i = 0; i < count; ++i) {
                             std::uint32_t const cls = static_cast<std::uint32_t>(byteClass[pat[i]]);
                             maskTable[cls * Wc + lane] |= (std::uint32_t{1} << i);
@@ -938,6 +942,7 @@ struct WaveKernel {
                     Byte* const buf = sharedBytes + wave.textBase;
                     Byte const* const src = packed + d.textOffset;
                     std::uint32_t const S = d.textLen;
+#pragma unroll 4
                     for (std::uint32_t i = lane; i < S; i += Wc)
                         buf[Wc + i] = byteClass[src[i]];
                     buf[lane] = static_cast<Byte>(padClass);
@@ -1414,16 +1419,8 @@ void run(alpaka::concepts::Executor auto executor, char** input, Size count, lon
     }
 
     // Some tall waves build their masks locally. Skip global mask precompute
-    // for pattern words that no other wave reads, and reorder tall waves first
-    // so their kernel launch reserves only their smaller shared arena.
-    Size tallWaves = 0;
-    for (auto const& wave : scratch.waves)
-        if ((wave.flags & TALL_LAYOUT_FLAG) != 0u) ++tallWaves;
-    if (tallWaves != 0 && tallWaves != scratch.waves.size()) {
-        std::stable_partition(scratch.waves.begin(), scratch.waves.end(), [](WaveTask const& wave) {
-            return (wave.flags & TALL_LAYOUT_FLAG) != 0u;
-        });
-    }
+    // for pattern words that no other wave reads. Keep all waves in one launch
+    // so short and tall waves overlap instead of serializing two grids.
     if (masksEnabled) {
         scratch.needMask.assign(count, Byte{0});
         for (WaveTask const& wave : scratch.waves) {
@@ -1524,23 +1521,17 @@ void run(alpaka::concepts::Executor auto executor, char** input, Size count, lon
                                          scoresBuf.data()});
     }
     if (!scratch.waves.empty()) {
-        auto launchWaveRange = [&](Size begin, Size end) {
-            if (begin >= end) return;
-            std::uint32_t maxArena = 0;
-            for (Size i = begin; i < end; ++i)
-                if (scratch.waves[i].arenaBytes > maxArena) maxArena = scratch.waves[i].arenaBytes;
-            auto spec = onHost::FrameSpec{Vec{end - begin}, Vec{Wsize}, executor};
-            queue.enqueue(spec, KernelBundle{WaveKernel{maxArena}, static_cast<const Byte*>(metaDev.data()), lo,
-                                             static_cast<std::uint32_t>(numPlanned),
-                                             static_cast<std::uint32_t>(begin),
-                                             static_cast<std::uint32_t>(end),
-                                             static_cast<std::uint64_t>(scratch.waveIndex.size()),
-                                             static_cast<std::uint64_t>(end - begin),
-                                             static_cast<const std::uint32_t*>(masksBuf.data()), scoresBuf.data(),
-                                             classes, static_cast<std::uint32_t>(padClass)});
-        };
-        launchWaveRange(0, tallWaves);
-        launchWaveRange(tallWaves, scratch.waves.size());
+        std::uint32_t maxArena = 0;
+        for (auto const& wave : scratch.waves)
+            if (wave.arenaBytes > maxArena) maxArena = wave.arenaBytes;
+        auto spec = onHost::FrameSpec{Vec{scratch.waves.size()}, Vec{Wsize}, executor};
+        queue.enqueue(spec, KernelBundle{WaveKernel{maxArena}, static_cast<const Byte*>(metaDev.data()), lo,
+                                         static_cast<std::uint32_t>(numPlanned),
+                                         static_cast<std::uint32_t>(scratch.waves.size()),
+                                         static_cast<std::uint64_t>(scratch.waveIndex.size()),
+                                         static_cast<std::uint64_t>(scratch.waves.size()),
+                                         static_cast<const std::uint32_t*>(masksBuf.data()), scoresBuf.data(),
+                                         classes, static_cast<std::uint32_t>(padClass)});
     }
     if (!scratch.fallbacks.empty()) {
         Size launched = 0;
