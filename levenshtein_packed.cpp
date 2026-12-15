@@ -427,7 +427,6 @@ struct MaskBuildKernel {
                                   std::uint32_t classes, std::uint32_t totalMaskWords, std::uint32_t* masks) const {
         const WordDesc* words = reinterpret_cast<const WordDesc*>(meta + layout.wordOff);
         const Byte* packed = meta + layout.packedOff;
-        const Byte* byteClass = meta + layout.classOff;
         for (auto idx : onAcc::makeIdxMap(acc, onAcc::worker::threadsInGrid, IdxRange{totalMaskWords})) {
             std::uint32_t const i = static_cast<std::uint32_t>(idx.x());
             if (i >= totalMaskWords) continue;
@@ -451,8 +450,8 @@ struct MaskBuildKernel {
             std::uint64_t const limit = d.length < endPos ? d.length : endPos;
             std::uint32_t mask = 0u;
             for (std::uint64_t pos = bitBase; pos < limit; ++pos) {
-                Byte const b = packed[d.byteOffset + pos];
-                if (static_cast<std::uint32_t>(byteClass[b]) == cls)
+                Byte const clsByte = packed[d.byteOffset + pos];
+                if (static_cast<std::uint32_t>(clsByte) == cls)
                     mask |= (std::uint32_t{1} << static_cast<std::uint32_t>(pos - bitBase));
             }
             masks[i] = mask;
@@ -488,82 +487,113 @@ ALPAKA_FN_ACC ALPAKA_FN_INLINE BlockStep blockStep(std::uint32_t vp, std::uint32
 }
 
 // One pair per warp with one 32-bit pattern block per lane (B <= W). The
-// direct class masks are staged as [class][lane], so each lane reads its own
-// bank, and the text is staged as dense classes with W zero-padding classes on
-// both sides. The tick is the branchless Myers update of levenshtein.cpp:
-// carry enters at the last addition, commit follows the unconditional carry
-// exchange, and the steady loop prefetches the next match mask.
+// vertical and horizontal differences use the same formulation as
+// levenshtein.cpp. The direct class masks are staged as [class][lane], so each
+// lane reads its own bank, and the text is staged as dense classes with W
+// zero-padding classes on both sides.
+struct TallNothing {
+    constexpr void operator()(const auto&) const {}
+};
+
+template<class V>
+struct TallChanges {
+    using Block = alpaka::GetValueType_t<V>;
+    V positive, negative;
+
+    static constexpr TallChanges ascending() { return {~V{}, V{}}; }
+    constexpr int sum(Block rows) const {
+        const Block live = ~Block{} >> (std::numeric_limits<Block>::digits - rows);
+        return alpaka::popcount(positive & live) - alpaka::popcount(negative & live);
+    }
+};
+
+template<class V>
+struct TallCarry {
+    using Block = alpaka::GetValueType_t<V>;
+    V not_positive, negative;
+
+    constexpr TallCarry below(const TallCarry& carry) const {
+        return {(not_positive << Block{1}) | carry.not_positive, (negative << Block{1}) | carry.negative};
+    }
+    constexpr TallCarry last() const {
+        constexpr Block row = std::numeric_limits<Block>::digits - 1;
+        return {not_positive >> row, negative >> row};
+    }
+};
+
+template<class V, class Between = TallNothing>
+ALPAKA_FN_INLINE constexpr TallCarry<V> tallAdvance(TallChanges<V>& column, const V& matches,
+                                                    const TallCarry<V>& carry, Between&& between = {},
+                                                    bool commit = true) {
+    auto& [up, down] = column;
+    const auto& free = matches | down;
+    const auto& sum = ((matches & up) + up) + carry.negative;
+    const TallCarry<V> across{(up | matches | sum) & ~down, up & (matches | ~sum)};
+    between(across);
+    if (commit) {
+        const auto& above = across.below(carry);
+        up = (above.negative & free) | (above.not_positive & ~free);
+        down = free & ~above.not_positive;
+    }
+    return across.last();
+}
+
 ALPAKA_FN_ACC ALPAKA_FN_INLINE void runTallSingle(Acc auto const& acc, WaveTask const& wave, PairDesc const& d,
                                                   std::uint32_t lane, std::uint32_t const* table,
                                                   Byte const* sharedBytes, long* scores) {
     constexpr std::uint32_t Wc = ALPAKA_TYPEOF(acc)::getWarpSize();
+    using Bits = std::uint32_t;
     std::uint32_t const B = d.blocks;
     std::uint32_t const S = d.textLen;
     Byte const* const source = sharedBytes + wave.textBase + (Wc - lane);
-    std::uint32_t up = 0xFFFFFFFFu;
-    std::uint32_t down = 0u;
-    // The horizontal differences of the lane above, in the Carry encoding of
-    // the baseline kernel. The first values preserve the column of a waiting lane.
-    std::uint32_t aboveNp = 0xFFFFFFFFu;
-    std::uint32_t aboveNeg = 0u;
+    std::uint32_t const* const tableLane = table + lane;
 
-    auto step = [&](std::uint32_t matches) ALPAKA_LAMBDA_INLINE {
-        std::uint32_t const carryNp = (lane != 0u) ? (aboveNp >> 31) : 0u;
-        std::uint32_t const carryNeg = (lane != 0u) ? (aboveNeg >> 31) : 0u;
-        std::uint32_t const free = matches | down;
-        std::uint32_t const sum = ((matches & up) + up) + carryNeg;
-        std::uint32_t const acrossNp = (up | matches | sum) & ~down;
-        std::uint32_t const acrossNeg = up & (matches | ~sum);
-        aboveNp = warp::shflUp(acc, whole, acrossNp, 1u, Wc);
-        aboveNeg = warp::shflUp(acc, whole, acrossNeg, 1u, Wc);
-        std::uint32_t const rowNp = (acrossNp << 1) | carryNp;
-        std::uint32_t const rowNeg = (acrossNeg << 1) | carryNeg;
-        up = (rowNeg & free) | (rowNp & ~free);
-        down = free & ~rowNp;
+    auto column = TallChanges<Bits>::ascending();
+    TallCarry<Bits> above{.not_positive = ~Bits{0}, .negative = 0};
+    const TallCarry<Bits> zero{};
+    auto exchange = [&](const TallCarry<Bits>& across) {
+        above = {warp::shflUp(acc, whole, across.not_positive, 1u),
+                 warp::shflUp(acc, whole, across.negative, 1u)};
     };
-    auto stepMaybe = [&](std::uint32_t matches, bool commit) ALPAKA_LAMBDA_INLINE {
-        std::uint32_t const carryNp = (lane != 0u) ? (aboveNp >> 31) : 0u;
-        std::uint32_t const carryNeg = (lane != 0u) ? (aboveNeg >> 31) : 0u;
-        std::uint32_t const free = matches | down;
-        std::uint32_t const sum = ((matches & up) + up) + carryNeg;
-        std::uint32_t const acrossNp = (up | matches | sum) & ~down;
-        std::uint32_t const acrossNeg = up & (matches | ~sum);
-        aboveNp = warp::shflUp(acc, whole, acrossNp, 1u, Wc);
-        aboveNeg = warp::shflUp(acc, whole, acrossNeg, 1u, Wc);
-        if (commit) {
-            std::uint32_t const rowNp = (acrossNp << 1) | carryNp;
-            std::uint32_t const rowNeg = (acrossNeg << 1) | carryNeg;
-            up = (rowNeg & free) | (rowNp & ~free);
-            down = free & ~rowNp;
-        }
+    auto step = [&](const Bits& matches) {
+        const TallCarry<Bits> carry = lane ? above.last() : zero;
+        tallAdvance(column, matches, carry, exchange, true);
     };
-    auto eqAt = [&](std::uint32_t t) ALPAKA_LAMBDA_INLINE -> std::uint32_t {
-        return table[static_cast<std::uint32_t>(source[t]) * Wc + lane];
+    auto eqAt = [&](std::uint32_t t) ALPAKA_LAMBDA_INLINE -> Bits {
+        return tableLane[static_cast<std::uint32_t>(source[t]) * Wc];
     };
-
+    std::uint32_t const last = B - 1u;
     if (S >= Wc) {
         for (std::uint32_t t = 0; t < Wc; ++t) step(eqAt(t));
-        std::uint32_t matches = eqAt(Wc);
+        Bits matches = eqAt(Wc);
 #pragma unroll 4
         for (std::uint32_t t = Wc; t < S; ++t) {
-            std::uint32_t const next = eqAt(t + 1u);
+            const Bits next = eqAt(t + 1u);
             step(matches);
             matches = next;
         }
+        for (std::uint32_t s = 0; s < last; ++s) {
+            const Bits next = eqAt(S + s);
+            const TallCarry<Bits> carry = lane ? above.last() : zero;
+            tallAdvance(column, next, carry, exchange, s < lane);
+        }
     } else {
+        // Short text with one warp per pair: the prologue commits every tick,
+        // then the last lanes finish their staggered tail.
         for (std::uint32_t t = 0; t < S; ++t) step(eqAt(t));
+        for (std::uint32_t s = 0; s < last; ++s) {
+            const Bits next = eqAt(S + s);
+            const TallCarry<Bits> carry = lane ? above.last() : zero;
+            tallAdvance(column, next, carry, exchange, s < lane);
+        }
     }
-    std::uint32_t const last = B - 1u;
-    for (std::uint32_t s = 0; s < last; ++s) stepMaybe(eqAt(S + s), s < lane);
 
-    std::int32_t dsum = 0;
-    if (lane < B) {
-        std::uint32_t const live = (lane + 1u == B) ? tailMask(d.patLen) : 0xFFFFFFFFu;
-        dsum = alpaka::popcount(up & live) - alpaka::popcount(down & live);
-    }
-    for (std::uint32_t off = Wc / 2u; off != 0u; off >>= 1)
-        dsum += warp::shflDown(acc, whole, dsum, off, Wc);
-    if (lane == 0u) scores[d.rank] = static_cast<long>(d.textLen) + static_cast<long>(dsum);
+    std::uint32_t const first = lane * 32u;
+    std::uint32_t const remaining = d.patLen > first ? d.patLen - first : 0u;
+    int delta = remaining ? column.sum(remaining < 32u ? remaining : 32u) : 0;
+    for (std::uint32_t stepSize = Wc / 2u; stepSize != 0u; stepSize >>= 1)
+        delta += warp::shflDown(acc, whole, delta, stepSize);
+    if (lane == 0u) scores[d.rank] = static_cast<long>(d.textLen) + static_cast<long>(delta);
 }
 
 // One pair per warp (g == W). Text and masks are in shared memory (or text is
@@ -598,8 +628,7 @@ ALPAKA_FN_ACC ALPAKA_FN_INLINE void runSingleShared(Acc auto const& acc, WaveTas
         } else {
             bool const in = (t >= rel) && ((t - rel) < S);
             std::uint32_t const jj = in ? (t - rel) : 0u;
-            Byte const ch = in ? packed[d.textOffset + jj] : Byte{0};
-            return in ? static_cast<std::uint32_t>(byteClass[ch]) : padClass;
+            return in ? static_cast<std::uint32_t>(packed[d.textOffset + jj]) : padClass;
         }
     };
     auto loadEqSet = [&](std::uint32_t t, std::uint32_t (&out)[TB]) ALPAKA_LAMBDA_INLINE {
@@ -795,8 +824,7 @@ ALPAKA_FN_ACC ALPAKA_FN_INLINE void runGlobalWave(Acc auto const& acc, WaveTask 
     for (std::uint32_t t = 0; t < wave.waveTicks; ++t) {
         bool const inText = groupActive && (t >= rel) && ((t - rel) < S);
         std::uint32_t const jj = inText ? (t - rel) : 0u;
-        Byte const ch = inText ? packed[d.textOffset + jj] : Byte{0};
-        std::uint32_t const cls = inText ? static_cast<std::uint32_t>(byteClass[ch]) : padClass;
+        std::uint32_t const cls = inText ? static_cast<std::uint32_t>(packed[d.textOffset + jj]) : padClass;
         bool const commit = groupActive && (static_cast<std::uint64_t>(t) < static_cast<std::uint64_t>(S) + rel);
         std::uint32_t const pc0 = (rel == 0u) ? 1u : (incoming & 1u);
         std::uint32_t const nc0 = (rel == 0u) ? 0u : ((incoming >> 1) & 1u);
@@ -880,16 +908,15 @@ struct WaveKernel {
                     for (std::uint32_t c = 0; c < classes; ++c) maskTable[c * Wc + lane] = 0u;
                     std::uint32_t const B = d.blocks;
                     if (lane < B) {
-                        std::uint64_t const first = std::uint64_t{lane} * 32u;
-                        std::uint64_t const remain =
-                            d.patLen > first ? static_cast<std::uint64_t>(d.patLen) - first : 0ull;
-                        std::uint32_t const count =
-                            remain < 32u ? static_cast<std::uint32_t>(remain) : 32u;
+                        std::uint32_t const first = lane * 32u;
+                        std::uint32_t const remain = d.patLen > first ? d.patLen - first : 0u;
+                        std::uint32_t const count = remain < 32u ? remain : 32u;
                         Byte const* const pat = packed + d.patOffset + first;
+                        std::uint32_t* const maskLane = maskTable + lane;
 #pragma unroll 4
                         for (std::uint32_t i = 0; i < count; ++i) {
-                            std::uint32_t const cls = static_cast<std::uint32_t>(byteClass[pat[i]]);
-                            maskTable[cls * Wc + lane] |= (std::uint32_t{1} << i);
+                            std::uint32_t const cls = static_cast<std::uint32_t>(pat[i]);
+                            maskLane[cls * Wc] |= (std::uint32_t{1} << i);
                         }
                     }
                     Byte* const buf = sharedBytes + wave.textBase;
@@ -897,7 +924,7 @@ struct WaveKernel {
                     std::uint32_t const S = d.textLen;
 #pragma unroll 4
                     for (std::uint32_t i = lane; i < S; i += Wc)
-                        buf[Wc + i] = byteClass[src[i]];
+                        buf[Wc + i] = src[i];
                     buf[lane] = static_cast<Byte>(padClass);
                     buf[Wc + S + lane] = static_cast<Byte>(padClass);
                 }
@@ -928,7 +955,7 @@ struct WaveKernel {
                             std::int32_t const j = static_cast<std::int32_t>(i) - static_cast<std::int32_t>(g);
                             Byte c = static_cast<Byte>(padClass);
                             if (j >= 0 && j < static_cast<std::int32_t>(S))
-                                c = byteClass[srcText[static_cast<std::uint32_t>(j)]];
+                                c = srcText[static_cast<std::uint32_t>(j)];
                             buf[i] = c;
                         }
                     }
@@ -1128,11 +1155,15 @@ void run(alpaka::concepts::Executor auto executor, char** input, Size count, lon
     };
 
     if (!sameInput) {
-    // Packed bytes: leading zeros, each word followed by W zero bytes for safe dummy reads.
+    std::uint32_t const classes = scratch.dense.classes;
+    std::uint32_t const padClass = static_cast<std::uint32_t>(scratch.dense.id[0]);
+
+    // Packed bytes: dense class bytes, with W padding class bytes around each
+    // word for safe dummy reads. Device code then needs no byte-class table load.
     Size const pad = Wsize;
     Size totalPacked = pad;
     for (auto const& wi : scratch.words) totalPacked += wi.bytes.size() + pad;
-    scratch.packed.assign(totalPacked, Byte{0});
+    scratch.packed.assign(totalPacked, static_cast<Byte>(padClass));
     scratch.wordDescs.resize(count);
     Size cursor = pad;
     for (Size i = 0; i < count; ++i) {
@@ -1141,14 +1172,14 @@ void run(alpaka::concepts::Executor auto executor, char** input, Size count, lon
         d.length = scratch.words[i].bytes.size();
         std::uint64_t blocks = d.length / 32 + (d.length % 32 ? 1 : 0);
         d.blocks = blocks <= std::numeric_limits<std::uint32_t>::max() ? static_cast<std::uint32_t>(blocks) : 0u;
-        if (!scratch.words[i].bytes.empty()) {
-            std::memcpy(scratch.packed.data() + cursor, scratch.words[i].bytes.data(), scratch.words[i].bytes.size());
-        }
+        Byte const* const src = reinterpret_cast<Byte const*>(scratch.words[i].bytes.data());
+        Byte* const dst = scratch.packed.data() + cursor;
+        Byte const* const map = scratch.dense.id.data();
+        for (Size k = 0; k < scratch.words[i].bytes.size(); ++k)
+            dst[k] = map[src[k]];
         cursor += scratch.words[i].bytes.size() + pad;
         scratch.wordDescs[i] = d;
     }
-
-    std::uint32_t const classes = scratch.dense.classes;
     std::uint32_t const maxFastBlocks = W * MAX_B;
     std::uint64_t totalMaskWords64 = 0;
     std::uint64_t totalMaskBlocks64 = 0;
