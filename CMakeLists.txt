@@ -1,5 +1,5 @@
 # Build the static library `levenshtein` and the program `check` that checks its distances.
-# `LEV_ALGORITHMS` selects any combination of Myers, WagnerFischer and WagnerFischerTiled (default: all three).
+# `LEV_ALGORITHMS` selects any combination of Myers, WagnerFischer, WagnerFischerTiled and Packed (default: all four).
 # Myers and WagnerFischerTiled build one shared library for each CMake-enabled Alpaka API and select a
 # backend at runtime. WagnerFischer is the CPU-only two_rows implementation.
 # The launch options enable the backends.
@@ -13,8 +13,8 @@ project(levenshtein LANGUAGES CXX)
 
 set(LEV_ALPAKA "${CMAKE_CURRENT_LIST_DIR}/third_party/alpaka" CACHE PATH "The alpaka checkout")
 set(LEV_WARPS_PER_BLOCK 1 CACHE STRING "Maximum warps of a thread block on a GPU, capped by device properties")
-set(LEV_ALGORITHMS "Myers;WagnerFischer;WagnerFischerTiled" CACHE STRING "Enabled algorithms: Myers, WagnerFischer, WagnerFischerTiled")
-set(LEV_SOURCE "" CACHE STRING "Legacy single-source override: multicore.cpp or a file in forms/. Use LEV_ALGORITHMS for Myers, WagnerFischer, WagnerFischerTiled.")
+set(LEV_ALGORITHMS "Myers;WagnerFischer;WagnerFischerTiled;Packed" CACHE STRING "Enabled algorithms: Myers, WagnerFischer, WagnerFischerTiled, Packed")
+set(LEV_SOURCE "" CACHE STRING "Legacy single-source override: multicore.cpp or a file in forms/. Use LEV_ALGORITHMS for Myers, WagnerFischer, WagnerFischerTiled, Packed.")
 add_subdirectory("${LEV_ALPAKA}" alpaka)
 
 # Keep old algorithm source selectors working, but expose LEV_ALGORITHMS as the primary switch.
@@ -33,14 +33,14 @@ if(LEV_SOURCE)
 endif()
 
 if(NOT LEV_LEGACY_SOURCE)
-    set(LEV_KNOWN_ALGORITHMS Myers WagnerFischer WagnerFischerTiled)
+    set(LEV_KNOWN_ALGORITHMS Myers WagnerFischer WagnerFischerTiled Packed)
     list(REMOVE_DUPLICATES LEV_ALGORITHMS)
     if(NOT LEV_ALGORITHMS)
-        message(FATAL_ERROR "LEV_ALGORITHMS is empty. Choose Myers, WagnerFischer, or WagnerFischerTiled.")
+        message(FATAL_ERROR "LEV_ALGORITHMS is empty. Choose Myers, WagnerFischer, WagnerFischerTiled, or Packed.")
     endif()
     foreach(algorithm IN LISTS LEV_ALGORITHMS)
         if(NOT algorithm IN_LIST LEV_KNOWN_ALGORITHMS)
-            message(FATAL_ERROR "Unknown algorithm '${algorithm}'. Choose Myers, WagnerFischer, or WagnerFischerTiled.")
+            message(FATAL_ERROR "Unknown algorithm '${algorithm}'. Choose Myers, WagnerFischer, WagnerFischerTiled, or Packed.")
         endif()
     endforeach()
 
@@ -77,9 +77,12 @@ if(NOT LEV_LEGACY_SOURCE)
             if(algorithm STREQUAL "Myers")
                 set(algorithm_source "${CMAKE_CURRENT_SOURCE_DIR}/levenshtein.cpp")
                 set(file_suffix "")
-            else()
+            elseif(algorithm STREQUAL "WagnerFischerTiled")
                 set(algorithm_source "${CMAKE_CURRENT_SOURCE_DIR}/levenshtein_tiled.cpp")
                 set(file_suffix "_wagner_fischer_tiled")
+            else()
+                set(algorithm_source "${CMAKE_CURRENT_SOURCE_DIR}/levenshtein_packed.cpp")
+                set(file_suffix "_packed")
             endif()
             foreach(api IN LISTS ALPAKA_API_LIST)
                 string(TOLOWER "${api}" api_lower)
