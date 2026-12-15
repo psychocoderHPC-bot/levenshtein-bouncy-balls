@@ -1595,33 +1595,50 @@ void run(alpaka::concepts::Executor auto executor, char** input, Size count, lon
                                          static_cast<std::uint32_t>(count), gpuClasses, scratch.totalMaskWords,
                                          masksBuf.data()});
     }
-    if (!scratch.tallTasks.empty()) {
+    std::uint32_t waveMaxArena = 0;
+    for (auto const& wave : scratch.waves)
+        if (wave.arenaBytes > waveMaxArena) waveMaxArena = wave.arenaBytes;
+    auto launchTall = [&](auto const& q) {
         auto spec = onHost::FrameSpec{Vec{scratch.tallTasks.size()}, Vec{Wsize}, executor};
-        queue.enqueue(spec, KernelBundle{TallKernel{scratch.tallMaxArena}, static_cast<const Byte*>(metaDev.data()), lo,
-                                         static_cast<std::uint32_t>(scratch.pairDescs.size()),
-                                         static_cast<std::uint32_t>(scratch.tallTasks.size()),
-                                         gpuClasses, gpuPadClass, scoresBuf.data()});
-    }
-    if (!scratch.waves.empty()) {
-        std::uint32_t maxArena = 0;
-        for (auto const& wave : scratch.waves)
-            if (wave.arenaBytes > maxArena) maxArena = wave.arenaBytes;
+        q.enqueue(spec, KernelBundle{TallKernel{scratch.tallMaxArena}, static_cast<const Byte*>(metaDev.data()), lo,
+                                     static_cast<std::uint32_t>(scratch.pairDescs.size()),
+                                     static_cast<std::uint32_t>(scratch.tallTasks.size()),
+                                     gpuClasses, gpuPadClass, scoresBuf.data()});
+    };
+    auto launchWaves = [&](auto const& q) {
         auto spec = onHost::FrameSpec{Vec{scratch.waves.size()}, Vec{Wsize}, executor};
-        queue.enqueue(spec, KernelBundle{WaveKernel{maxArena}, static_cast<const Byte*>(metaDev.data()), lo,
-                                         static_cast<std::uint32_t>(scratch.pairDescs.size()),
-                                         static_cast<std::uint32_t>(scratch.waves.size()),
-                                         static_cast<std::uint64_t>(scratch.waveIndex.size()),
-                                         static_cast<std::uint64_t>(scratch.waves.size()),
-                                         static_cast<const std::uint32_t*>(masksBuf.data()), scoresBuf.data(),
-                                         gpuClasses, gpuPadClass});
-    }
-    if (!scratch.fallbacks.empty()) {
+        q.enqueue(spec, KernelBundle{WaveKernel{waveMaxArena}, static_cast<const Byte*>(metaDev.data()), lo,
+                                     static_cast<std::uint32_t>(scratch.pairDescs.size()),
+                                     static_cast<std::uint32_t>(scratch.waves.size()),
+                                     static_cast<std::uint64_t>(scratch.waveIndex.size()),
+                                     static_cast<std::uint64_t>(scratch.waves.size()),
+                                     static_cast<const std::uint32_t*>(masksBuf.data()), scoresBuf.data(),
+                                     gpuClasses, gpuPadClass});
+    };
+    auto launchFallbacks = [&]() {
+        if (scratch.fallbacks.empty()) return;
         Size launched = 0;
         auto spec = makeWarpSpec(device, scratch.fallbacks.size(), executor, Wsize, launched);
         queue.enqueue(spec, KernelBundle{FallbackKernel{}, static_cast<const Byte*>(metaDev.data()), lo,
                                          static_cast<std::uint32_t>(scratch.pairDescs.size()),
                                          static_cast<std::uint32_t>(scratch.fallbacks.size()), launched,
                                          workspaceBuf.data(), scoresBuf.data()});
+    };
+    bool const bothFast = !scratch.tallTasks.empty() && !scratch.waves.empty();
+    if (bothFast) {
+        // Prep/mask work above used the blocking queue and is host-visible here.
+        // Run tall and regular waves on independent nonblocking streams.
+        static auto tallQueue = device.makeQueue(queueKind::nonBlocking);
+        static auto waveQueue = device.makeQueue(queueKind::nonBlocking);
+        launchTall(tallQueue);
+        launchWaves(waveQueue);
+        launchFallbacks();
+        onHost::wait(tallQueue);
+        onHost::wait(waveQueue);
+    } else {
+        if (!scratch.tallTasks.empty()) launchTall(queue);
+        if (!scratch.waves.empty()) launchWaves(queue);
+        launchFallbacks();
     }
     onHost::wait(queue);
     for (auto const& d : scratch.pairDescs) output[d.rank] = scoresBuf.data()[d.rank];
