@@ -16,6 +16,7 @@ for a single checker (`LEV_EXPERIMENT`) or a list of competitors (`LEV_COMPARE`)
 | [`runtime-myers`](runtime/levenshtein.cpp) | Myers by [@psychocoderHPC] | CPU, GPU |
 | [`runtime-tiled`](runtime/levenshtein_tiled.cpp) | Tiled Wagner–Fischer by [@psychocoderHPC] | CPU, GPU |
 | [`runtime-myers-packed`](runtime/levenshtein_myers_packed.cpp) | MyersPacked SIMD CPU and GPU wavefront | CPU, GPU |
+| [`runtime-myers-packed-split`](runtime/levenshtein_myers_packed_split.cpp) | MyersPackedSplit split-combine, batched patterns, guard-bit SAT CPU and GPU wavefront | CPU, GPU |
 | [`bddicken-rules`](bddicken-rules/two_rows.cpp) | Two-row Wagner–Fischer | Serial CPU |
 
 **For the closest comparison with bddicken/languages**, use
@@ -57,7 +58,7 @@ Add single-file entries to [the catalog](entries.cmake); the driver needs no per
 ## Runtime selection
 
 `-DLEV_EXPERIMENT=runtime` builds the [dispatcher](runtime/dispatcher.cpp) by [@psychocoderHPC] and all
-applicable plugins beside `check`. Use `-DLEV_ALGORITHMS='Myers;WagnerFischerTiled;MyersPacked'`
+applicable plugins beside `check`. Use `-DLEV_ALGORITHMS='Myers;WagnerFischerTiled;MyersPacked;MyersPackedSplit'`
 to narrow the set. For a mixed CPU/CUDA build, use a fresh `build/runtime` directory, replace `-DLEV_BACKEND=cuda` with
 `-Dalpaka_DEP_CUDA=ON -Dalpaka_DEP_OMP=OFF` and replace `-DLEV_COMPARE=...` with
 `-DLEV_EXPERIMENT=runtime`. Then use:

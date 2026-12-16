@@ -12,6 +12,7 @@ set(lev_bddicken-rules experiments/bddicken-rules/two_rows.cpp)
 set(algorithm_runtime-myers Myers)
 set(algorithm_runtime-tiled WagnerFischerTiled)
 set(algorithm_runtime-myers-packed MyersPacked)
+set(algorithm_runtime-myers-packed-split MyersPackedSplit)
 
 function(lev_source name output)
     if(NOT DEFINED lev_${name})
